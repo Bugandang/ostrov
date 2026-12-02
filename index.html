@@ -1,0 +1,1084 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<title>Жизнь на Острове</title>
+<script src="https://cdn.jsdelivr.net/npm/three@0.128.0/build/three.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/three@0.128.0/examples/js/controls/PointerLockControls.js"></script>
+<style>
+*{margin:0;padding:0;box-sizing:border-box}
+body{overflow:hidden;background:#000;font-family:Arial,sans-serif}
+canvas{display:block}
+#overlay{position:fixed;inset:0;background:rgba(0,20,0,.82);display:flex;
+  flex-direction:column;align-items:center;justify-content:center;color:#fff;
+  cursor:pointer;z-index:50;gap:16px}
+#overlay h1{font-size:52px;font-family:Georgia,serif;text-shadow:0 2px 30px rgba(80,200,80,.9)}
+#overlay p{color:#aaa;font-size:15px;line-height:2.2;text-align:center}
+#overlay .btn{padding:14px 50px;background:linear-gradient(135deg,#2a8a3a,#1a6020);
+  border:none;border-radius:30px;color:#fff;font-size:20px;cursor:pointer;
+  box-shadow:0 4px 24px rgba(40,140,60,.6);font-family:inherit}
+#cross{position:fixed;top:50%;left:50%;transform:translate(-50%,-50%);
+  pointer-events:none;z-index:10;width:20px;height:20px}
+#cross::before,#cross::after{content:'';position:absolute;background:rgba(255,255,255,.9);border-radius:1px}
+#cross::before{width:2px;height:20px;left:9px;top:0}
+#cross::after{width:20px;height:2px;left:0;top:9px}
+#htime{position:fixed;top:14px;left:50%;transform:translateX(-50%);
+  background:rgba(0,0,0,.6);color:#fff;padding:8px 24px;border-radius:22px;
+  font-size:15px;pointer-events:none;border:1px solid rgba(255,255,255,.12)}
+#hinv{position:fixed;top:14px;right:14px;
+  background:rgba(0,0,0,.6);color:#fff;padding:8px 18px;border-radius:16px;
+  font-size:15px;pointer-events:none;border:1px solid rgba(255,255,255,.12);line-height:1.8}
+#hmsg{position:fixed;bottom:88px;left:50%;transform:translateX(-50%);
+  background:rgba(0,0,0,.82);color:#fff;padding:10px 30px;border-radius:28px;
+  font-size:17px;pointer-events:none;border:1px solid rgba(255,255,255,.18);
+  transition:opacity .35s;opacity:0;white-space:nowrap}
+#bite{position:fixed;top:38%;left:50%;transform:translate(-50%,-50%);
+  color:#ffff33;font-size:40px;font-weight:bold;text-shadow:0 0 24px #ffaa00;
+  pointer-events:none;display:none;animation:pulse .28s ease-in-out infinite alternate}
+#tip{position:fixed;bottom:20px;left:50%;transform:translateX(-50%);
+  color:rgba(255,255,255,.35);font-size:13px;pointer-events:none}
+@keyframes pulse{from{transform:translate(-50%,-50%) scale(1)}to{transform:translate(-50%,-50%) scale(1.18)}}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="overlay">
+  <h1>🏝 Жизнь на Острове</h1>
+  <p>Огромный остров. Живи, рыбачь, собирай грибы, готовь еду.<br>
+     <span style="color:#666">WASD — ходить &nbsp;|&nbsp; Shift — бежать &nbsp;|&nbsp; Мышь — смотреть &nbsp;|&nbsp; E — действие</span></p>
+  <button class="btn">▶ Играть</button>
+</div>
+<div id="cross"></div>
+<div id="htime">День 1 — 06:00</div>
+<div id="hinv">🐟 0 &nbsp; 🍄 0 &nbsp; 🍖 0</div>
+<div id="hmsg"></div>
+<div id="bite">🐟 КЛЮЁТ! [E]</div>
+<div id="tip">WASD — движение | Shift — бег | E — действие | F — погладить животное | Esc — пауза</div>
+
+<script>
+(function(){
+'use strict';
+
+// ── RENDERER ───────────────────────────────────────────────────────────────────
+var canvas = document.getElementById('c');
+var renderer = new THREE.WebGLRenderer({canvas:canvas, antialias:true});
+renderer.setPixelRatio(Math.min(devicePixelRatio,2));
+renderer.setSize(innerWidth,innerHeight);
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+renderer.setClearColor(0x87ceeb);
+
+var scene = new THREE.Scene();
+scene.fog = new THREE.FogExp2(0x87ceeb, 0.0015);
+
+var camera = new THREE.PerspectiveCamera(75, innerWidth/innerHeight, 0.1, 4000);
+
+window.addEventListener('resize', function(){
+  renderer.setSize(innerWidth,innerHeight);
+  camera.aspect = innerWidth/innerHeight;
+  camera.updateProjectionMatrix();
+});
+
+// ── CONTROLS ───────────────────────────────────────────────────────────────────
+var controls = new THREE.PointerLockControls(camera, canvas);
+scene.add(controls.getObject());
+
+var overlay = document.getElementById('overlay');
+var started = false;
+overlay.addEventListener('click', function(){ controls.lock(); });
+controls.addEventListener('lock', function(){
+  overlay.style.display = 'none';
+  started = true;
+});
+controls.addEventListener('unlock', function(){
+  if(gameState === 'sleeping') return;
+  overlay.querySelector('h1').textContent = started ? '⏸ Пауза' : '🏝 Жизнь на Острове';
+  overlay.style.display = 'flex';
+});
+
+// ── RNG ────────────────────────────────────────────────────────────────────────
+var _s = 31337;
+function rng(){ _s=(_s*1664525+1013904223)&0xffffffff; return (_s>>>0)/0xffffffff; }
+
+// ── TERRAIN ────────────────────────────────────────────────────────────────────
+function terrainH(x,z){
+  var d = Math.sqrt(x*x+z*z);
+  var falloff = Math.max(0, 1-Math.pow(d/400,2.3));
+  falloff *= falloff;
+  var h = 0;
+  h += Math.sin(x*0.008)*Math.cos(z*0.009)*18;
+  h += Math.sin(x*0.022+1.7)*Math.cos(z*0.019+2.3)*9;
+  h += Math.sin(x*0.048+3.1)*Math.cos(z*0.044+1.2)*5;
+  h += Math.sin(x*0.10+0.8)*Math.cos(z*0.11+1.5)*2.5;
+  h += Math.sin(x*0.22+2.2)*Math.cos(z*0.19+0.3)*1.2;
+  h += Math.sin(x*0.5+1.1)*Math.cos(z*0.48+2.8)*0.5;
+  return h*falloff - Math.max(0,d-340)*0.35;
+}
+
+var TSEGS=140, TSIZE=950;
+var tGeo = new THREE.PlaneGeometry(TSIZE,TSIZE,TSEGS,TSEGS);
+tGeo.rotateX(-Math.PI/2);
+var tPos = tGeo.attributes.position;
+for(var i=0;i<tPos.count;i++) tPos.setY(i, terrainH(tPos.getX(i),tPos.getZ(i)));
+tGeo.computeVertexNormals();
+
+var cols=[];
+for(var i=0;i<tPos.count;i++){
+  var y=tPos.getY(i);
+  if(y<-0.3)       cols.push(0.55,0.48,0.30);
+  else if(y<0.9)   cols.push(0.85,0.76,0.52);
+  else if(y<4)     cols.push(0.28,0.60,0.20);
+  else if(y<8)     cols.push(0.20,0.48,0.13);
+  else if(y<12)    cols.push(0.35,0.44,0.28);
+  else             cols.push(0.62,0.58,0.52);
+}
+tGeo.setAttribute('color', new THREE.Float32BufferAttribute(cols,3));
+var terrain = new THREE.Mesh(tGeo, new THREE.MeshLambertMaterial({vertexColors:true}));
+terrain.receiveShadow = true;
+scene.add(terrain);
+
+// ── WATER ──────────────────────────────────────────────────────────────────────
+var waterMat = new THREE.MeshLambertMaterial({color:0x1a6fa8,transparent:true,opacity:0.82});
+var waterMesh = new THREE.Mesh(new THREE.PlaneGeometry(4000,4000), waterMat);
+waterMesh.rotation.x = -Math.PI/2;
+waterMesh.position.y = 0.28;
+scene.add(waterMesh);
+var seaFloor = new THREE.Mesh(new THREE.PlaneGeometry(4000,4000),
+  new THREE.MeshLambertMaterial({color:0x0a3a5c}));
+seaFloor.rotation.x = -Math.PI/2;
+seaFloor.position.y = -8;
+scene.add(seaFloor);
+
+// ── LIGHTS ─────────────────────────────────────────────────────────────────────
+var ambient = new THREE.AmbientLight(0xffffff,0.32);
+scene.add(ambient);
+
+var sun = new THREE.DirectionalLight(0xfff8e0,1.4);
+sun.castShadow = true;
+sun.shadow.mapSize.set(2048,2048);
+sun.shadow.camera.near = 1;
+sun.shadow.camera.far  = 500;
+sun.shadow.camera.left = -600;
+sun.shadow.camera.right= 600;
+sun.shadow.camera.top  = 600;
+sun.shadow.camera.bottom=-600;
+scene.add(sun);
+
+var sunMesh = new THREE.Mesh(new THREE.SphereGeometry(22,8,8),
+  new THREE.MeshBasicMaterial({color:0xffffaa}));
+scene.add(sunMesh);
+var moonMesh = new THREE.Mesh(new THREE.SphereGeometry(14,8,8),
+  new THREE.MeshBasicMaterial({color:0xdde0ff}));
+scene.add(moonMesh);
+
+// ── SKY & STARS ────────────────────────────────────────────────────────────────
+var skyMat = new THREE.MeshBasicMaterial({color:0x87ceeb,side:THREE.BackSide});
+scene.add(new THREE.Mesh(new THREE.SphereGeometry(3000,16,8), skyMat));
+
+var sv=[];
+for(var s=0;s<2500;s++){
+  var ph=rng()*Math.PI*2, ct=rng()*2-1, st=Math.sqrt(1-ct*ct), r=2500;
+  sv.push(r*st*Math.cos(ph), Math.abs(r*ct)+10, r*st*Math.sin(ph));
+}
+var starGeo = new THREE.BufferGeometry();
+starGeo.setAttribute('position',new THREE.Float32BufferAttribute(sv,3));
+var stars = new THREE.Points(starGeo, new THREE.PointsMaterial({color:0xffffff,size:1.8}));
+stars.visible = false;
+scene.add(stars);
+
+// ── TREES ──────────────────────────────────────────────────────────────────────
+var trunkMat = new THREE.MeshLambertMaterial({color:0x5c3d1e});
+var lmats = [
+  new THREE.MeshLambertMaterial({color:0x2a7520}),
+  new THREE.MeshLambertMaterial({color:0x358c25}),
+  new THREE.MeshLambertMaterial({color:0x1e6018}),
+];
+
+function addTree(x,z){
+  var y=terrainH(x,z);
+  if(y<1.3||y>13) return;
+  var g=new THREE.Group(); g.position.set(x,y,z);
+  var ht=3.5+rng()*2.5;
+  var tr=new THREE.Mesh(new THREE.CylinderGeometry(0.15,0.24,ht,7),trunkMat);
+  tr.position.y=ht/2; tr.castShadow=true; g.add(tr);
+  var lm=lmats[(rng()*3)|0], lr=1.5+rng();
+  for(var li=0;li<3;li++){
+    var cn=new THREE.Mesh(new THREE.ConeGeometry(lr*(1-li*0.14),lr*1.5,7),lm);
+    cn.position.y=ht+li*lr*0.55; cn.castShadow=true; g.add(cn);
+    lr*=0.72;
+  }
+  scene.add(g);
+}
+
+for(var ti=0;ti<600;ti++){
+  var tx=(rng()-0.5)*760, tz=(rng()-0.5)*760;
+  if(Math.sqrt(tx*tx+tz*tz)<40) continue;
+  addTree(tx,tz);
+}
+
+// ── ROCKS ──────────────────────────────────────────────────────────────────────
+var rockMat = new THREE.MeshLambertMaterial({color:0x707060});
+for(var ri=0;ri<220;ri++){
+  var rx=(rng()-0.5)*740, rz=(rng()-0.5)*740;
+  var ry=terrainH(rx,rz);
+  if(ry<0.8||ry>14) continue;
+  var rs=0.3+rng()*1.1;
+  var rock=new THREE.Mesh(new THREE.DodecahedronGeometry(rs,0),rockMat);
+  rock.position.set(rx,ry+rs*0.35,rz);
+  rock.rotation.set(rng()*Math.PI,rng()*Math.PI,rng()*Math.PI);
+  rock.castShadow=true;
+  scene.add(rock);
+}
+
+// ── HOUSE ──────────────────────────────────────────────────────────────────────
+var HX=20, HZ=0;
+var hY=terrainH(HX,HZ);
+
+var wallMat  = new THREE.MeshLambertMaterial({color:0xc9a87c});
+var roofMat2 = new THREE.MeshLambertMaterial({color:0x8b3a28});
+var doorMat2 = new THREE.MeshLambertMaterial({color:0x5c3018});
+var winMat   = new THREE.MeshLambertMaterial({color:0xaad4f0,transparent:true,opacity:0.65});
+var woodMat2 = new THREE.MeshLambertMaterial({color:0x7a5c3a});
+
+var hg=new THREE.Group(); hg.position.set(HX,hY,HZ);
+var walls2=new THREE.Mesh(new THREE.BoxGeometry(9,4.5,7),wallMat);
+walls2.position.y=2.25; walls2.castShadow=walls2.receiveShadow=true; hg.add(walls2);
+var rc=new THREE.Mesh(new THREE.ConeGeometry(7,3,4),roofMat2);
+rc.rotation.y=Math.PI/4; rc.position.y=5.75; rc.castShadow=true; hg.add(rc);
+var hd=new THREE.Mesh(new THREE.BoxGeometry(1.4,2.6,0.18),doorMat2);
+hd.position.set(0,1.3,3.59); hg.add(hd);
+[-2.5,2.5].forEach(function(wx){
+  var w=new THREE.Mesh(new THREE.BoxGeometry(1.2,1.2,0.15),winMat);
+  w.position.set(wx,2.5,3.59); hg.add(w);
+});
+// Back window
+var wb=new THREE.Mesh(new THREE.BoxGeometry(1.2,1.2,0.15),winMat);
+wb.position.set(0,2.5,-3.59); hg.add(wb);
+scene.add(hg);
+
+// Bed
+var bedGrp=new THREE.Group(); bedGrp.position.set(HX-3,hY,HZ-0.5);
+var bframe=new THREE.Mesh(new THREE.BoxGeometry(1.8,0.5,3.2),woodMat2);
+bframe.position.y=0.25; bedGrp.add(bframe);
+var bmatt=new THREE.Mesh(new THREE.BoxGeometry(1.6,0.3,3),
+  new THREE.MeshLambertMaterial({color:0x4466cc}));
+bmatt.position.y=0.65; bedGrp.add(bmatt);
+var bpil=new THREE.Mesh(new THREE.BoxGeometry(1.4,0.22,0.9),
+  new THREE.MeshLambertMaterial({color:0xeeeeff}));
+bpil.position.set(0,0.92,-1); bedGrp.add(bpil);
+scene.add(bedGrp);
+
+// Table inside
+var table=new THREE.Mesh(new THREE.BoxGeometry(1.4,0.1,0.9),woodMat2);
+table.position.set(HX+2.5,hY+0.85,HZ+0.5);
+scene.add(table);
+var tleg=new THREE.Mesh(new THREE.CylinderGeometry(0.06,0.06,0.8,5),woodMat2);
+tleg.position.set(HX+2.5,hY+0.4,HZ+0.5);
+scene.add(tleg);
+
+// ── PIER ───────────────────────────────────────────────────────────────────────
+var PIERX=40;
+var pierMat2=new THREE.MeshLambertMaterial({color:0x8b6914});
+var postMat3=new THREE.MeshLambertMaterial({color:0x6a4a0a});
+
+for(var pi=0;pi<28;pi++){
+  var pz=230+pi*2.5;
+  var py=Math.max(terrainH(PIERX,pz),0.14);
+  var plk=new THREE.Mesh(new THREE.BoxGeometry(3.2,0.22,1.5),pierMat2);
+  plk.position.set(PIERX,py+0.11,pz); plk.castShadow=true;
+  scene.add(plk);
+}
+for(var pp=0;pp<14;pp++){
+  var ppz=231+pp*4.8;
+  var ppy=Math.max(terrainH(PIERX,ppz),0)-0.6;
+  [PIERX-1.3,PIERX+1.3].forEach(function(ppx){
+    var post=new THREE.Mesh(new THREE.CylinderGeometry(0.12,0.12,2.6,6),postMat3);
+    post.position.set(ppx,ppy,ppz); scene.add(post);
+  });
+}
+
+// Boat
+var boatMat=new THREE.MeshLambertMaterial({color:0xb07030});
+var boatBody=new THREE.Mesh(new THREE.BoxGeometry(2.8,0.75,5.5),boatMat);
+boatBody.position.set(PIERX+8,0.52,272); scene.add(boatBody);
+var mast=new THREE.Mesh(new THREE.CylinderGeometry(0.06,0.06,4.5,5),
+  new THREE.MeshLambertMaterial({color:0x5c3010}));
+mast.position.set(PIERX+8,2.8,272); scene.add(mast);
+var sail=new THREE.Mesh(new THREE.ConeGeometry(1.5,3.5,4),
+  new THREE.MeshLambertMaterial({color:0xddd8cc,side:THREE.DoubleSide}));
+sail.position.set(PIERX+8,4,272); sail.rotation.y=Math.PI/4; scene.add(sail);
+
+// ── CAMPFIRE ───────────────────────────────────────────────────────────────────
+var CFX=-30, CFZ=45;
+var cfY=terrainH(CFX,CFZ);
+var stoneMat2=new THREE.MeshLambertMaterial({color:0x888878});
+for(var ci=0;ci<8;ci++){
+  var ca=(ci/8)*Math.PI*2;
+  var cs=new THREE.Mesh(new THREE.SphereGeometry(0.28,5,4),stoneMat2);
+  cs.position.set(CFX+Math.cos(ca)*0.9,cfY+0.12,CFZ+Math.sin(ca)*0.9);
+  cs.castShadow=true; scene.add(cs);
+}
+var logM=new THREE.MeshLambertMaterial({color:0x4a2a08});
+for(var cl=0;cl<3;cl++){
+  var cla=(cl/3)*Math.PI;
+  var lg=new THREE.Mesh(new THREE.CylinderGeometry(0.08,0.11,1.6,6),logM);
+  lg.rotation.z=1.1;
+  lg.position.set(CFX+Math.cos(cla)*0.38,cfY+0.28,CFZ+Math.sin(cla)*0.38);
+  scene.add(lg);
+}
+var fireLight=new THREE.PointLight(0xff6600,2.3,11);
+fireLight.position.set(CFX,cfY+1.5,CFZ);
+scene.add(fireLight);
+var fireParts=[];
+for(var fp=0;fp<12;fp++){
+  var fm=new THREE.Mesh(new THREE.SphereGeometry(0.1,4,3),
+    new THREE.MeshBasicMaterial({color:0xff4400}));
+  fm.position.set(CFX,cfY+0.5,CFZ);
+  fireParts.push(fm); scene.add(fm);
+}
+
+// ── FLOWERS ────────────────────────────────────────────────────────────────────
+var flCols=[0xff6688,0xffdd33,0xff8833,0xcc44ff,0x44ccff,0xffffff];
+var stemM2=new THREE.MeshBasicMaterial({color:0x228822});
+for(var fli=0;fli<400;fli++){
+  var flx=(rng()-0.5)*740,flz=(rng()-0.5)*740;
+  var fly=terrainH(flx,flz);
+  if(fly<1.3||fly>7) continue;
+  var flm=new THREE.Mesh(new THREE.SphereGeometry(0.12,5,3),
+    new THREE.MeshBasicMaterial({color:flCols[(rng()*flCols.length)|0]}));
+  flm.position.set(flx,fly+0.26,flz); scene.add(flm);
+  var fst=new THREE.Mesh(new THREE.CylinderGeometry(0.02,0.02,0.28,4),stemM2);
+  fst.position.set(flx,fly+0.14,flz); scene.add(fst);
+}
+
+// ── MUSHROOMS ──────────────────────────────────────────────────────────────────
+var shrCapM=new THREE.MeshLambertMaterial({color:0xcc2200});
+var shrStmM=new THREE.MeshLambertMaterial({color:0xeeeebb});
+var mushrooms=[];
+for(var mi=0;mi<90;mi++){
+  var mx=(rng()-0.5)*740,mz2=(rng()-0.5)*740;
+  if(Math.sqrt(mx*mx+mz2*mz2)<35) continue;
+  var my=terrainH(mx,mz2);
+  if(my<1.2||my>11) continue;
+  var mg=new THREE.Group(); mg.position.set(mx,my,mz2);
+  var st2=new THREE.Mesh(new THREE.CylinderGeometry(0.07,0.09,0.32,6),shrStmM);
+  st2.position.y=0.16; mg.add(st2);
+  var cap2=new THREE.Mesh(new THREE.SphereGeometry(0.2,8,6),shrCapM);
+  cap2.scale.y=0.5; cap2.position.y=0.4; mg.add(cap2);
+  scene.add(mg);
+  mushrooms.push({g:mg,x:mx,z:mz2,picked:false});
+}
+
+// ── ANIMALS ────────────────────────────────────────────────────────────────────
+var deerBodyM = new THREE.MeshLambertMaterial({color:0x8B5E3C});
+var deerLegM  = new THREE.MeshLambertMaterial({color:0x7a4e2a});
+var deerHeadM = new THREE.MeshLambertMaterial({color:0xa06840});
+var deerAntM  = new THREE.MeshLambertMaterial({color:0x6b4020});
+var rabbitM   = new THREE.MeshLambertMaterial({color:0xd8cdb8});
+var rabbitEM  = new THREE.MeshLambertMaterial({color:0xf4d4c8});
+var boarM     = new THREE.MeshLambertMaterial({color:0x3e2e1e});
+var foxM      = new THREE.MeshLambertMaterial({color:0xcc5500});
+var foxBellyM = new THREE.MeshLambertMaterial({color:0xeecc88});
+
+function makeDeer(x,z){
+  var y=terrainH(x,z); if(y<1.5||y>10) return null;
+  var g=new THREE.Group();
+  var body=new THREE.Mesh(new THREE.BoxGeometry(1.3,0.65,0.55),deerBodyM);
+  body.position.y=1.2; body.castShadow=true; g.add(body);
+  var neck=new THREE.Mesh(new THREE.CylinderGeometry(0.13,0.15,0.5,6),deerBodyM);
+  neck.position.set(0.52,1.63,0); neck.rotation.z=-0.4; g.add(neck);
+  var head=new THREE.Mesh(new THREE.BoxGeometry(0.38,0.32,0.32),deerHeadM);
+  head.position.set(0.84,1.88,0); head.castShadow=true; g.add(head);
+  var a1=new THREE.Mesh(new THREE.CylinderGeometry(0.02,0.03,0.42,4),deerAntM);
+  a1.position.set(0.78,2.15,0.07); a1.rotation.z=-0.28; g.add(a1);
+  var a2=a1.clone(); a2.position.set(0.78,2.15,-0.07); g.add(a2);
+  var ab1=new THREE.Mesh(new THREE.CylinderGeometry(0.015,0.02,0.22,4),deerAntM);
+  ab1.position.set(0.72,2.32,0.08); ab1.rotation.z=0.6; g.add(ab1);
+  var ab2=ab1.clone(); ab2.position.set(0.72,2.32,-0.08); g.add(ab2);
+  var legs=[];
+  [[-0.36,0.35],[-0.36,-0.35],[0.36,0.35],[0.36,-0.35]].forEach(function(xz2){
+    var leg=new THREE.Mesh(new THREE.CylinderGeometry(0.07,0.055,0.82,5),deerLegM);
+    leg.position.set(xz2[0],0.82,xz2[1]); g.add(leg); legs.push(leg);
+  });
+  g.position.set(x,y,z); scene.add(g);
+  return {grp:g,legs:legs,x:x,z:z,angle:rng()*Math.PI*2,speed:0,state:'idle',timer:rng()*3+1,legPhase:rng()*Math.PI*2,type:'deer'};
+}
+
+function makeRabbit(x,z){
+  var y=terrainH(x,z); if(y<1||y>9) return null;
+  var g=new THREE.Group();
+  var body=new THREE.Mesh(new THREE.SphereGeometry(0.22,7,5),rabbitM);
+  body.scale.y=1.15; body.position.y=0.28; g.add(body);
+  var head=new THREE.Mesh(new THREE.SphereGeometry(0.15,7,5),rabbitM);
+  head.position.set(0.2,0.52,0); g.add(head);
+  var e1=new THREE.Mesh(new THREE.CylinderGeometry(0.025,0.03,0.28,5),rabbitEM);
+  e1.position.set(0.24,0.73,0.05); e1.rotation.z=0.15; g.add(e1);
+  var e2=e1.clone(); e2.position.set(0.24,0.73,-0.05); g.add(e2);
+  var tail=new THREE.Mesh(new THREE.SphereGeometry(0.07,5,4),rabbitM);
+  tail.position.set(-0.23,0.3,0); g.add(tail);
+  var nose=new THREE.Mesh(new THREE.SphereGeometry(0.025,4,3),
+    new THREE.MeshLambertMaterial({color:0xff9999}));
+  nose.position.set(0.35,0.5,0); g.add(nose);
+  g.position.set(x,y,z); scene.add(g);
+  return {grp:g,x:x,z:z,angle:rng()*Math.PI*2,speed:0,state:'idle',timer:rng()*2+0.5,hopTimer:0,type:'rabbit'};
+}
+
+function makeBoar(x,z){
+  var y=terrainH(x,z); if(y<1.5||y>10) return null;
+  var g=new THREE.Group();
+  var body=new THREE.Mesh(new THREE.BoxGeometry(0.95,0.52,0.48),boarM);
+  body.position.y=0.58; body.castShadow=true; g.add(body);
+  var head=new THREE.Mesh(new THREE.BoxGeometry(0.32,0.3,0.3),boarM);
+  head.position.set(0.58,0.65,0); g.add(head);
+  var snout=new THREE.Mesh(new THREE.CylinderGeometry(0.07,0.09,0.2,6),boarM);
+  snout.rotation.z=Math.PI/2; snout.position.set(0.76,0.6,0); g.add(snout);
+  var tusk1=new THREE.Mesh(new THREE.CylinderGeometry(0.015,0.015,0.18,4),
+    new THREE.MeshLambertMaterial({color:0xddcc99}));
+  tusk1.rotation.z=Math.PI/2; tusk1.position.set(0.74,0.52,0.06); g.add(tusk1);
+  var tusk2=tusk1.clone(); tusk2.position.set(0.74,0.52,-0.06); g.add(tusk2);
+  var legs=[];
+  [[-0.28,0.17],[-0.28,-0.17],[0.28,0.17],[0.28,-0.17]].forEach(function(xz3){
+    var leg=new THREE.Mesh(new THREE.CylinderGeometry(0.06,0.05,0.56,5),boarM);
+    leg.position.set(xz3[0],0.28,xz3[1]); g.add(leg); legs.push(leg);
+  });
+  g.position.set(x,y,z); scene.add(g);
+  return {grp:g,legs:legs,x:x,z:z,angle:rng()*Math.PI*2,speed:0,state:'idle',timer:rng()*3+2,legPhase:rng()*Math.PI*2,type:'boar'};
+}
+
+function makeFox(x,z){
+  var y=terrainH(x,z); if(y<1||y>9) return null;
+  var g=new THREE.Group();
+  var body=new THREE.Mesh(new THREE.BoxGeometry(0.75,0.38,0.36),foxM);
+  body.position.y=0.55; body.castShadow=true; g.add(body);
+  var belly=new THREE.Mesh(new THREE.BoxGeometry(0.5,0.2,0.34),foxBellyM);
+  belly.position.y=0.46; g.add(belly);
+  var head=new THREE.Mesh(new THREE.BoxGeometry(0.28,0.26,0.26),foxM);
+  head.position.set(0.46,0.62,0); g.add(head);
+  var snout=new THREE.Mesh(new THREE.BoxGeometry(0.2,0.14,0.18),foxM);
+  snout.position.set(0.64,0.56,0); g.add(snout);
+  var ear1=new THREE.Mesh(new THREE.ConeGeometry(0.06,0.15,4),foxM);
+  ear1.position.set(0.42,0.78,0.08); g.add(ear1);
+  var ear2=ear1.clone(); ear2.position.set(0.42,0.78,-0.08); g.add(ear2);
+  var tail=new THREE.Mesh(new THREE.SphereGeometry(0.14,6,5),foxM);
+  tail.scale.z=2; tail.position.set(-0.52,0.55,0); g.add(tail);
+  var tailTip=new THREE.Mesh(new THREE.SphereGeometry(0.1,5,4),rabbitM);
+  tailTip.position.set(-0.72,0.55,0); g.add(tailTip);
+  var legs=[];
+  [[-0.22,0.14],[-0.22,-0.14],[0.22,0.14],[0.22,-0.14]].forEach(function(xz4){
+    var leg=new THREE.Mesh(new THREE.CylinderGeometry(0.04,0.035,0.5,5),foxM);
+    leg.position.set(xz4[0],0.26,xz4[1]); g.add(leg); legs.push(leg);
+  });
+  g.position.set(x,y,z); scene.add(g);
+  return {grp:g,legs:legs,x:x,z:z,angle:rng()*Math.PI*2,speed:0,state:'idle',timer:rng()*2+1,legPhase:rng()*Math.PI*2,type:'fox'};
+}
+
+var animals=[];
+for(var di=0;di<22;di++){
+  var ax=(rng()-0.5)*700,az=(rng()-0.5)*700;
+  if(Math.sqrt(ax*ax+az*az)<50) continue;
+  var an=makeDeer(ax,az); if(an) animals.push(an);
+}
+for(var rbi=0;rbi<35;rbi++){
+  var ax2=(rng()-0.5)*700,az2=(rng()-0.5)*700;
+  var an2=makeRabbit(ax2,az2); if(an2) animals.push(an2);
+}
+for(var boi=0;boi<18;boi++){
+  var ax3=(rng()-0.5)*680,az3=(rng()-0.5)*680;
+  if(Math.sqrt(ax3*ax3+az3*az3)<55) continue;
+  var an3=makeBoar(ax3,az3); if(an3) animals.push(an3);
+}
+for(var fxi=0;fxi<18;fxi++){
+  var ax4=(rng()-0.5)*690,az4=(rng()-0.5)*690;
+  var an4=makeFox(ax4,az4); if(an4) animals.push(an4);
+}
+
+// Seagulls
+var sgWingM=new THREE.MeshLambertMaterial({color:0xfafafa,side:THREE.DoubleSide});
+var sgBodyM=new THREE.MeshLambertMaterial({color:0xeeeeee});
+var seagulls=[];
+for(var sgi=0;sgi<25;sgi++){
+  var sg=new THREE.Group();
+  var sgb=new THREE.Mesh(new THREE.SphereGeometry(0.18,6,4),sgBodyM);
+  sgb.scale.z=1.9; sg.add(sgb);
+  var wL=new THREE.Mesh(new THREE.BoxGeometry(0.9,0.04,0.22),sgWingM);
+  wL.position.set(-0.52,0,0); sg.add(wL);
+  var wR=wL.clone(); wR.position.set(0.52,0,0); sg.add(wR);
+  var bk=new THREE.Mesh(new THREE.ConeGeometry(0.05,0.25,5),sgBodyM);
+  bk.rotation.z=-Math.PI/2; bk.position.set(0.32,0.02,0); sg.add(bk);
+  var scx=(rng()-0.5)*600,scz=(rng()-0.5)*600;
+  var scr=60+rng()*120,sch=55+rng()*80;
+  sg.position.set(scx+scr,sch,scz);
+  scene.add(sg);
+  seagulls.push({grp:sg,wL:wL,wR:wR,cx:scx,cz:scz,radius:scr,
+                 angle:rng()*Math.PI*2,speed:0.25+rng()*0.35,height:sch});
+}
+
+// ── INPUT ──────────────────────────────────────────────────────────────────────
+var keys={};
+window.addEventListener('keydown',function(e){keys[e.code]=true;});
+window.addEventListener('keyup',  function(e){delete keys[e.code];});
+
+// ── SHIP ───────────────────────────────────────────────────────────────────────
+var shipGrp = new THREE.Group();
+var hullM  = new THREE.MeshLambertMaterial({color:0x7a3e10});
+var deckM  = new THREE.MeshLambertMaterial({color:0xa07830});
+var mastM2 = new THREE.MeshLambertMaterial({color:0x5c3010});
+var sailM2 = new THREE.MeshLambertMaterial({color:0xf0ead6,side:THREE.DoubleSide});
+var railM  = new THREE.MeshLambertMaterial({color:0x6a4810});
+
+// Hull (tapered with two boxes)
+var hullBase=new THREE.Mesh(new THREE.BoxGeometry(7,2.2,16),hullM);
+hullBase.position.y=0.6; hullBase.castShadow=true; shipGrp.add(hullBase);
+var hullTop=new THREE.Mesh(new THREE.BoxGeometry(6.5,0.5,15.5),deckM);
+hullTop.position.y=1.85; shipGrp.add(hullTop);
+// Front prow
+var prow=new THREE.Mesh(new THREE.CylinderGeometry(0,2.5,3,4),hullM);
+prow.rotation.x=Math.PI/2; prow.position.set(0,0.6,9.5); shipGrp.add(prow);
+// Railing
+[[0,1.9,7.5],[0,1.9,-7.5]].forEach(function(p){
+  var r=new THREE.Mesh(new THREE.BoxGeometry(6,0.15,0.15),railM);
+  r.position.set(p[0],p[1],p[2]); shipGrp.add(r);
+});
+[[-3,1.9,0],[3,1.9,0]].forEach(function(p){
+  var r=new THREE.Mesh(new THREE.BoxGeometry(0.15,0.15,15),railM);
+  r.position.set(p[0],p[1],p[2]); shipGrp.add(r);
+});
+// Mast
+var mast2=new THREE.Mesh(new THREE.CylinderGeometry(0.16,0.2,12,8),mastM2);
+mast2.position.set(0,7.9,0); mast2.castShadow=true; shipGrp.add(mast2);
+// Crossbeam
+var beam=new THREE.Mesh(new THREE.CylinderGeometry(0.07,0.07,6,6),mastM2);
+beam.rotation.z=Math.PI/2; beam.position.set(0,11,0); shipGrp.add(beam);
+// Main sail
+var mainSail=new THREE.Mesh(new THREE.PlaneGeometry(5.5,6.5),sailM2);
+mainSail.position.set(0,8,0.1); shipGrp.add(mainSail);
+// Steering wheel
+var wheelMat=new THREE.MeshLambertMaterial({color:0x8b5e20});
+var wheel=new THREE.Mesh(new THREE.TorusGeometry(0.5,0.07,6,12),wheelMat);
+wheel.position.set(0,2.6,-5.5); wheel.rotation.x=Math.PI/3; shipGrp.add(wheel);
+for(var ws=0;ws<8;ws++){
+  var wa=(ws/8)*Math.PI*2;
+  var spoke=new THREE.Mesh(new THREE.CylinderGeometry(0.04,0.04,1,5),wheelMat);
+  spoke.position.set(Math.cos(wa)*0.5,2.6+Math.sin(wa)*0.5,-5.5);
+  spoke.rotation.z=wa; spoke.rotation.x=Math.PI/3; shipGrp.add(spoke);
+}
+// Flag
+var flagM=new THREE.MeshBasicMaterial({color:0xcc2200,side:THREE.DoubleSide});
+var flag=new THREE.Mesh(new THREE.PlaneGeometry(1.2,0.8),flagM);
+flag.position.set(0.7,13.5,0); shipGrp.add(flag);
+// Cabin
+var cabinM=new THREE.MeshLambertMaterial({color:0x9a7040});
+var cabin=new THREE.Mesh(new THREE.BoxGeometry(5,2,4),cabinM);
+cabin.position.set(0,2.85,-4); cabin.castShadow=true; shipGrp.add(cabin);
+var cabinRoof=new THREE.Mesh(new THREE.ConeGeometry(3.6,1.2,4),hullM);
+cabinRoof.rotation.y=Math.PI/4; cabinRoof.position.set(0,4.45,-4); shipGrp.add(cabinRoof);
+
+// Lanterns
+var lanternM=new THREE.MeshBasicMaterial({color:0xffee88});
+var lantern1=new THREE.Mesh(new THREE.SphereGeometry(0.2,6,4),lanternM);
+lantern1.position.set(0,12.5,0); shipGrp.add(lantern1);
+var shipLight=new THREE.PointLight(0xffcc44,1.5,25);
+shipLight.position.set(0,12,0); shipGrp.add(shipLight);
+
+// Place ship near pier dock
+var SHIP_START_X=PIERX+18, SHIP_START_Z=258;
+shipGrp.position.set(SHIP_START_X,0.28,SHIP_START_Z);
+scene.add(shipGrp);
+
+// Ship state
+var onShip=false;
+var shipAngle=0;
+var shipSpeed=0;
+var shipTurnSpeed=0;
+var SHIP_ZONE_R2=100;
+
+// ── SHARKS ─────────────────────────────────────────────────────────────────────
+var sharkBodyM = new THREE.MeshLambertMaterial({color:0x607080});
+var sharkBellyM= new THREE.MeshLambertMaterial({color:0xd0d8dc});
+var sharkFinM  = new THREE.MeshLambertMaterial({color:0x506070});
+var sharkEyeM  = new THREE.MeshBasicMaterial({color:0x111111});
+
+function makeShark(cx,cz,radius){
+  var g=new THREE.Group();
+  // body
+  var body=new THREE.Mesh(new THREE.SphereGeometry(1,10,6),sharkBodyM);
+  body.scale.set(1,0.55,3.5); body.position.y=-0.1; g.add(body);
+  // belly
+  var belly=new THREE.Mesh(new THREE.SphereGeometry(0.9,8,5),sharkBellyM);
+  belly.scale.set(0.85,0.4,3); belly.position.set(0,-0.18,-0.1); g.add(belly);
+  // dorsal fin (sticks up above water)
+  var finGeo=new THREE.BufferGeometry();
+  var fv=new Float32Array([0,0,0, 0,1.4,0.8, 0,0,1.8]);
+  finGeo.setAttribute('position',new THREE.Float32BufferAttribute(fv,3));
+  finGeo.setIndex([0,2,1]);
+  finGeo.computeVertexNormals();
+  var fin=new THREE.Mesh(finGeo,sharkFinM);
+  fin.position.set(0,0.25,-0.4); g.add(fin);
+  var fin2=fin.clone(); fin2.scale.x=-1; g.add(fin2);
+  // pectoral fins
+  var pFinGeo=new THREE.BufferGeometry();
+  var pfv=new Float32Array([0,0,0, 1.5,-0.3,0.3, 0.2,0,1.2]);
+  pFinGeo.setAttribute('position',new THREE.Float32BufferAttribute(pfv,3));
+  pFinGeo.setIndex([0,1,2,0,2,1]);
+  pFinGeo.computeVertexNormals();
+  var pFin=new THREE.Mesh(pFinGeo,sharkFinM);
+  pFin.position.set(0.8,-0.2,0.5); g.add(pFin);
+  var pFin2=pFin.clone(); pFin2.position.x=-0.8; pFin2.scale.x=-1; g.add(pFin2);
+  // tail
+  var tailGeo=new THREE.BufferGeometry();
+  var tv=new Float32Array([0,0,0, 0.8,0.6,-1.8, -0.8,0.6,-1.8, 0,-0.6,-2]);
+  tailGeo.setAttribute('position',new THREE.Float32BufferAttribute(tv,3));
+  tailGeo.setIndex([0,1,2, 0,3,1, 0,2,3]);
+  tailGeo.computeVertexNormals();
+  var tail=new THREE.Mesh(tailGeo,sharkFinM);
+  tail.position.set(0,0,-3.2); g.add(tail);
+  // eyes
+  var eye1=new THREE.Mesh(new THREE.SphereGeometry(0.12,5,4),sharkEyeM);
+  eye1.position.set(0.75,0.1,1.6); g.add(eye1);
+  var eye2=eye1.clone(); eye2.position.x=-0.75; g.add(eye2);
+  // mouth hint
+  var jawM=new THREE.MeshBasicMaterial({color:0xffffff});
+  var jaw=new THREE.Mesh(new THREE.SphereGeometry(0.35,6,4),jawM);
+  jaw.scale.set(1,0.3,1); jaw.position.set(0,-0.22,2.6); g.add(jaw);
+
+  // place at water surface
+  g.position.set(cx+radius,0.05,cz);
+  scene.add(g);
+  return {
+    grp:g, cx:cx, cz:cz, radius:radius,
+    angle:rng()*Math.PI*2,
+    speed:12+rng()*8,
+    chasing:false, chaseTimer:0,
+    diveY:0
+  };
+}
+
+var sharks=[];
+// Place sharks in open ocean around the island
+var sharkPositions=[
+  [500,200,180], [-480,150,220], [200,600,160],
+  [-300,-500,200], [600,-250,170], [-150,550,190],
+  [350,-400,210], [-550,100,150], [0,480,200],
+  [-400,-300,165], [500,400,180], [-200,-480,195],
+];
+sharkPositions.forEach(function(sp){
+  sharks.push(makeShark(sp[0],sp[1],sp[2]));
+});
+
+// ── GAME STATE ─────────────────────────────────────────────────────────────────
+var dayTime=0.26, dayDur=300, dayCount=1;
+var gameState='free'; // free | fishing_wait | fishing_bite | sleeping | cooking
+var inv={fish:0,shrooms:0,cooked:0};
+var nearAction=null;
+var fishTimer=0, biteTimer=0;
+
+function hhmm(){
+  var h=(dayTime*24)|0, m=((dayTime*24*60)%60)|0;
+  return h+':'+(m<10?'0':'')+m;
+}
+function updateHUD(){
+  document.getElementById('htime').textContent='День '+dayCount+' — '+hhmm();
+  document.getElementById('hinv').innerHTML=
+    '🐟 '+inv.fish+' &nbsp;🍄 '+inv.shrooms+' &nbsp;🍖 '+inv.cooked;
+}
+
+var msgTm=null;
+function msg(text,hide){
+  var el=document.getElementById('hmsg');
+  el.textContent=text; el.style.opacity='1';
+  clearTimeout(msgTm);
+  if(hide) msgTm=setTimeout(function(){el.style.opacity='0';},hide);
+}
+function noMsg(){clearTimeout(msgTm); document.getElementById('hmsg').style.opacity='0';}
+
+// ── ZONES ──────────────────────────────────────────────────────────────────────
+// Fishing at end of pier, sleep near bed, cook near fire
+function boardShip(){
+  if(onShip){
+    // disembark
+    onShip=false;
+    shipSpeed=0;
+    var sx=shipGrp.position.x+Math.cos(shipAngle+Math.PI/2)*10;
+    var sz=shipGrp.position.z+Math.sin(shipAngle+Math.PI/2)*10;
+    controls.getObject().position.set(sx,terrainH(sx,sz)+1.7,sz);
+    msg('Сошёл с корабля',2000);
+  } else {
+    onShip=true;
+    msg('⛵ На борту! WASD — управление, E — сойти',3000);
+  }
+}
+var zones=[
+  {x:PIERX, z:296, r2:30, lbl:'[E] Забросить удочку 🎣', fn:castFish},
+  {x:HX-3,  z:HZ-0.5, r2:12, lbl:'[E] Лечь спать 💤',   fn:doSleep},
+  {x:CFX,   z:CFZ,    r2:12, lbl:'[E] Приготовить рыбу 🍖',fn:doCook},
+  {get x(){return shipGrp.position.x;}, get z(){return shipGrp.position.z;}, r2:120, lbl:'[E] Сесть на корабль ⛵', fn:boardShip},
+];
+
+function castFish(){
+  if(gameState!=='free') return;
+  gameState='fishing_wait';
+  fishTimer=3+rng()*8;
+  msg('Удочка заброшена... ждёшь клёва');
+}
+function doSleep(){
+  if(gameState!=='free') return;
+  gameState='sleeping';
+  msg('💤 Засыпаешь...');
+  setTimeout(function(){
+    dayTime=0.26; dayCount++;
+    gameState='free';
+    updateHUD();
+    msg('☀ Доброе утро! День '+dayCount,3500);
+  },2500);
+}
+function doCook(){
+  if(gameState!=='free') return;
+  if(inv.fish<1){msg('Нет рыбы!',2000);return;}
+  gameState='cooking';
+  msg('Готовишь рыбу над огнём...');
+  setTimeout(function(){
+    inv.fish--; inv.cooked++;
+    gameState='free';
+    msg('Рыба готова! 🍖 Приготовленной рыбы: '+inv.cooked,3000);
+    updateHUD();
+  },3000);
+}
+
+var animalNames={deer:'оленя 🦌',rabbit:'кролика 🐇',boar:'кабана 🐗',fox:'лису 🦊'};
+var petCooldown=0;
+window.addEventListener('keydown',function(e){
+  if(!controls.isLocked) return;
+  if(e.code==='KeyF'){
+    var pp3=controls.getObject().position;
+    var closest=null, closestD=99999;
+    for(var ai2=0;ai2<animals.length;ai2++){
+      var a2=animals[ai2];
+      var dd2=(pp3.x-a2.x)*(pp3.x-a2.x)+(pp3.z-a2.z)*(pp3.z-a2.z);
+      if(dd2<closestD){closestD=dd2;closest=a2;}
+    }
+    if(closest&&closestD<60){
+      closest.state='idle';
+      closest.timer=5+rng()*3;
+      closest.speed=0;
+      // bounce animation
+      closest.grp.position.y=terrainH(closest.x,closest.z)+0.3;
+      msg('Погладил '+animalNames[closest.type]+'! 🥰',2500);
+    } else {
+      msg('Подойди ближе к животному...',1500);
+    }
+    return;
+  }
+  if(e.code!=='KeyE') return;
+  if(gameState==='fishing_bite'){
+    gameState='free';
+    document.getElementById('bite').style.display='none';
+    inv.fish++;
+    msg('🐟 Поймал рыбу! Всего рыб: '+inv.fish,3000);
+    updateHUD();
+    return;
+  }
+  if(nearAction){nearAction.fn();return;}
+  // eat cooked fish
+  if(inv.cooked>0){
+    inv.cooked--;
+    msg('😋 Съел рыбу! Вкусно! Осталось: '+inv.cooked,2500);
+    updateHUD();
+    return;
+  }
+  if(inv.fish>0){msg('Сначала приготовь рыбу у костра! 🔥',2000);return;}
+  // mushrooms
+  var p=controls.getObject().position;
+  for(var mi2=0;mi2<mushrooms.length;mi2++){
+    var ms=mushrooms[mi2];
+    if(ms.picked) continue;
+    var dd=(p.x-ms.x)*(p.x-ms.x)+(p.z-ms.z)*(p.z-ms.z);
+    if(dd<5.5){
+      ms.picked=true; ms.g.visible=false;
+      inv.shrooms++;
+      msg('🍄 Нашёл гриб! Грибов: '+inv.shrooms,2500);
+      updateHUD();
+      return;
+    }
+  }
+});
+
+// ── INITIAL POSITION ───────────────────────────────────────────────────────────
+(function(){
+  var sx=0,sz=80;
+  controls.getObject().position.set(sx,terrainH(sx,sz)+1.7,sz);
+  camera.rotation.y=Math.PI; // face toward center/house
+})();
+
+// ── MAIN LOOP ──────────────────────────────────────────────────────────────────
+var clock=new THREE.Clock();
+
+function animate(){
+  requestAnimationFrame(animate);
+  var dt=Math.min(clock.getDelta(),0.05);
+  var t=clock.getElapsedTime();
+
+  if(gameState!=='sleeping') dayTime=(dayTime+dt/dayDur)%1;
+
+  // Sun angle: 0.25=dawn, 0.5=noon, 0.75=dusk
+  var sunAng=(dayTime-0.25)*Math.PI*2;
+  var ssx=Math.cos(sunAng)*1000, ssy=Math.sin(sunAng)*900;
+  sunMesh.position.set(ssx,ssy,100);
+  moonMesh.position.set(-ssx,-ssy,-100);
+  sun.position.set(ssx,ssy,100);
+
+  var dayF=Math.max(0,Math.sin((dayTime-0.25)*Math.PI*2));
+  ambient.intensity=0.08+dayF*0.42;
+  sun.intensity=dayF*1.6;
+
+  // Sky gradient
+  var nr=0.02,ng=0.03,nb=0.14;
+  var dr=0.52,dg=0.80,db=0.92;
+  // Sunrise/sunset orange tint
+  var hAngle=Math.abs(Math.cos(sunAng));
+  var or=0.6*(1-hAngle)*dayF, og=0.3*(1-hAngle)*dayF;
+  var skyCol=new THREE.Color(nr+(dr-nr)*dayF+or, ng+(dg-ng)*dayF+og, nb+(db-nb)*dayF);
+  skyMat.color.copy(skyCol);
+  renderer.setClearColor(skyCol);
+  scene.fog.color.copy(skyCol);
+
+  sunMesh.visible=ssy>-100;
+  moonMesh.visible=-ssy>-100;
+  stars.visible=dayF<0.08;
+
+  // Water
+  waterMesh.position.y=0.28+Math.sin(t*0.55)*0.07;
+  waterMat.color.setHSL(0.58,0.65,0.10+dayF*0.24);
+
+  // Fire
+  fireLight.intensity=1.6+Math.sin(t*8.1)*0.7+Math.sin(t*13.3)*0.25;
+  fireParts.forEach(function(fp2,fi2){
+    var ph=fi2/fireParts.length*Math.PI*2;
+    fp2.position.y=cfY+0.3+Math.abs(Math.sin(t*4+ph))*1.0;
+    fp2.position.x=CFX+Math.sin(t*3.7+ph)*0.2;
+    fp2.position.z=CFZ+Math.cos(t*4.3+ph)*0.2;
+    var sc=Math.max(0.06,1.3-(fp2.position.y-cfY)*0.85);
+    fp2.scale.setScalar(sc);
+    fp2.material.color.setHSL(0.04+rng()*0.05,1,0.52);
+  });
+
+  // Ship control
+  if(onShip&&controls.isLocked){
+    var fwd=0,turn=0;
+    if(keys['KeyW']||keys['ArrowUp'])    fwd= 1;
+    if(keys['KeyS']||keys['ArrowDown'])  fwd=-1;
+    if(keys['KeyA']||keys['ArrowLeft'])  turn=-1;
+    if(keys['KeyD']||keys['ArrowRight']) turn= 1;
+    var boost=keys['ShiftLeft']||keys['ShiftRight']?1.6:1;
+    shipSpeed+=(fwd*18*boost-shipSpeed)*dt*1.8;
+    shipAngle+=turn*dt*(fwd!==0?0.9:0.4);
+    var nx=shipGrp.position.x+Math.sin(shipAngle)*shipSpeed*dt;
+    var nz=shipGrp.position.z+Math.cos(shipAngle)*shipSpeed*dt;
+    var nd2=Math.sqrt(nx*nx+nz*nz);
+    if(nd2<440&&terrainH(nx,nz)<0.5){
+      shipGrp.position.x=nx;
+      shipGrp.position.z=nz;
+    } else {
+      shipSpeed*=-0.3;
+      if(terrainH(nx,nz)>=0.5) msg('Мель! 🪨',1500);
+    }
+    shipGrp.position.y=0.28+Math.sin(t*0.5)*0.1;
+    shipGrp.rotation.y=shipAngle;
+    shipGrp.rotation.z=Math.sin(t*0.4)*0.03+shipSpeed*0.003;
+    shipGrp.rotation.x=Math.cos(t*0.5)*0.02;
+    // Camera rides ship
+    var camOff=new THREE.Vector3(0,4.5,0);
+    camOff.applyEuler(new THREE.Euler(0,shipAngle,0));
+    var cp=controls.getObject().position;
+    cp.x+=(shipGrp.position.x+camOff.x-cp.x)*0.25;
+    cp.y+=(shipGrp.position.y+camOff.y-cp.y)*0.25;
+    cp.z+=(shipGrp.position.z+camOff.z-cp.z)*0.25;
+    // Wake particles (reuse flag for speed display)
+    flag.rotation.y=Math.sin(t*3)*0.3*(Math.abs(shipSpeed)/10);
+    shipLight.intensity=1+Math.sin(t*2)*0.3;
+  }
+
+  // Player movement
+  if(!onShip&&controls.isLocked&&gameState!=='sleeping'){
+    var fx=0,fz2=0;
+    if(keys['KeyW']||keys['ArrowUp'])   fz2=-1;
+    if(keys['KeyS']||keys['ArrowDown']) fz2= 1;
+    if(keys['KeyA']||keys['ArrowLeft']) fx =-1;
+    if(keys['KeyD']||keys['ArrowRight'])fx = 1;
+    var run=keys['ShiftLeft']||keys['ShiftRight']?1.8:1;
+    var ln=Math.sqrt(fx*fx+fz2*fz2);
+    if(ln>0){
+      controls.moveRight(fx/ln*14*run*dt);
+      controls.moveForward(-fz2/ln*14*run*dt);
+    }
+    var p=controls.getObject().position;
+    var oldX=p.x, oldZ=p.z;
+    var pd=Math.sqrt(p.x*p.x+p.z*p.z);
+    if(pd>420){p.x*=420/pd;p.z*=420/pd;}
+    if(terrainH(p.x,p.z)<0.85){p.x=oldX;p.z=oldZ;}
+    var gh=Math.max(terrainH(p.x,p.z),0.28);
+    var tgt=gh+1.7;
+    p.y+=(tgt-p.y)*Math.min(1,13*dt);
+  }
+
+  // Fishing
+  if(gameState==='fishing_wait'){
+    fishTimer-=dt;
+    var dots='.'.repeat(1+((t*1.5)|0)%3);
+    msg('Ждёшь клёва'+dots);
+    if(fishTimer<=0){
+      gameState='fishing_bite';
+      biteTimer=2.0;
+      document.getElementById('bite').style.display='block';
+    }
+  }
+  if(gameState==='fishing_bite'){
+    biteTimer-=dt;
+    if(biteTimer<=0){
+      gameState='free';
+      document.getElementById('bite').style.display='none';
+      msg('Рыба сорвалась! 😢',2500);
+    }
+  }
+
+  // Sharks
+  var shipPos=shipGrp.position;
+  sharks.forEach(function(sh){
+    var distToShip=Math.sqrt((shipPos.x-sh.grp.position.x)*(shipPos.x-sh.grp.position.x)+(shipPos.z-sh.grp.position.z)*(shipPos.z-sh.grp.position.z));
+    // Chase ship if close
+    if(onShip&&distToShip<180&&!sh.chasing){
+      sh.chasing=true; sh.chaseTimer=15+rng()*10;
+    }
+    if(sh.chasing){
+      sh.chaseTimer-=dt;
+      if(sh.chaseTimer<=0||distToShip>300) sh.chasing=false;
+    }
+    if(sh.chasing){
+      // swim toward ship
+      var dx=shipPos.x-sh.grp.position.x;
+      var dz=shipPos.z-sh.grp.position.z;
+      var targetAngle=Math.atan2(dx,dz);
+      var da=targetAngle-sh.angle;
+      while(da>Math.PI) da-=Math.PI*2;
+      while(da<-Math.PI) da+=Math.PI*2;
+      sh.angle+=da*dt*1.5;
+      var spd=sh.speed*1.4;
+      sh.grp.position.x+=Math.sin(sh.angle)*spd*dt;
+      sh.grp.position.z+=Math.cos(sh.angle)*spd*dt;
+      if(distToShip<20){
+        if(onShip) msg('🦈 АКУЛА АТАКУЕТ КОРАБЛЬ! 😱',1500);
+        // bump ship
+        shipSpeed+=(rng()-0.5)*8;
+      }
+    } else {
+      // patrol circle
+      sh.angle+=dt*sh.speed/sh.radius;
+      sh.grp.position.x=sh.cx+Math.sin(sh.angle)*sh.radius;
+      sh.grp.position.z=sh.cz+Math.cos(sh.angle)*sh.radius;
+    }
+    sh.grp.rotation.y=sh.angle;
+    // body sway
+    sh.grp.rotation.z=Math.sin(t*1.5+sh.angle)*0.12;
+    // surface dive animation
+    sh.diveY=Math.sin(t*0.8+sh.angle)*0.25;
+    sh.grp.position.y=0.05+sh.diveY;
+  });
+
+  // Animals AI
+  var pp=controls.getObject().position;
+  animals.forEach(function(a){
+    a.timer-=dt;
+    var dx=pp.x-a.x, dz2=pp.z-a.z;
+    var distP=Math.sqrt(dx*dx+dz2*dz2);
+    var fleeR=a.type==='rabbit'?5:a.type==='boar'?3:4;
+    if(distP<fleeR&&a.state!=='flee'){
+      a.state='flee';
+      a.angle=Math.atan2(a.z-pp.z,a.x-pp.x);
+      a.timer=2+rng()*2;
+    }
+    if(a.timer<=0){
+      if(a.state==='flee'){a.state='idle';a.timer=rng()*2+1;}
+      else if(a.state==='idle'){a.state='walk';a.angle=rng()*Math.PI*2;a.timer=1+rng()*3;}
+      else{a.state='idle';a.timer=rng()*2+2;}
+    }
+    var tspd=0;
+    if(a.state==='walk') tspd=a.type==='rabbit'?2:a.type==='fox'?1.8:1.2;
+    if(a.state==='flee') tspd=a.type==='rabbit'?7:a.type==='deer'?6:a.type==='fox'?5:3;
+    a.speed+=(tspd-a.speed)*dt*5;
+    if(a.speed>0.05){
+      var nx=a.x+Math.cos(a.angle)*a.speed*dt;
+      var nz=a.z+Math.sin(a.angle)*a.speed*dt;
+      if(Math.sqrt(nx*nx+nz*nz)<400){
+        var ny=terrainH(nx,nz);
+        if(ny>0.5){a.x=nx;a.z=nz;a.grp.position.set(nx,ny,nz);}
+        else{a.angle+=Math.PI*(0.7+rng()*0.6);}
+      } else {a.angle+=Math.PI;}
+      a.grp.rotation.y=-a.angle+Math.PI/2;
+    }
+    if(a.legs&&a.speed>0.05){
+      a.legPhase+=dt*a.speed*3;
+      a.legs[0].rotation.x= Math.sin(a.legPhase)*0.55;
+      a.legs[1].rotation.x= Math.sin(a.legPhase+Math.PI)*0.55;
+      a.legs[2].rotation.x= Math.sin(a.legPhase+Math.PI)*0.55;
+      a.legs[3].rotation.x= Math.sin(a.legPhase)*0.55;
+    }
+    if(a.type==='rabbit'&&a.speed>0.1){
+      a.hopTimer+=dt*a.speed*5;
+      var gy=terrainH(a.x,a.z);
+      a.grp.position.y=gy+Math.max(0,Math.sin(a.hopTimer)*0.35);
+    }
+  });
+
+  // Seagulls
+  seagulls.forEach(function(sg){
+    sg.angle+=sg.speed*dt;
+    sg.grp.position.set(
+      sg.cx+Math.cos(sg.angle)*sg.radius,
+      sg.height+Math.sin(t*0.7+sg.angle)*2.5,
+      sg.cz+Math.sin(sg.angle)*sg.radius
+    );
+    sg.grp.rotation.y=sg.angle+Math.PI/2;
+    sg.wL.rotation.z=-Math.abs(Math.sin(t*3+sg.angle))*0.7-0.1;
+    sg.wR.rotation.z= Math.abs(Math.sin(t*3+sg.angle))*0.7+0.1;
+  });
+
+  // Detect nearby zones
+  if(controls.isLocked&&(gameState==='free'||gameState==='fishing_wait'||gameState==='fishing_bite')){
+    var p2=controls.getObject().position;
+    nearAction=null;
+    for(var zi=0;zi<zones.length;zi++){
+      var zn=zones[zi];
+      var dxz=(p2.x-zn.x)*(p2.x-zn.x)+(p2.z-zn.z)*(p2.z-zn.z);
+      if(dxz<zn.r2&&gameState==='free'){nearAction=zn;msg(zn.lbl);break;}
+    }
+    if(!nearAction&&gameState==='free'){
+      var foundS=false;
+      for(var mj=0;mj<mushrooms.length;mj++){
+        if(mushrooms[mj].picked) continue;
+        var md=(p2.x-mushrooms[mj].x)*(p2.x-mushrooms[mj].x)+(p2.z-mushrooms[mj].z)*(p2.z-mushrooms[mj].z);
+        if(md<6){msg('[E] Собрать гриб 🍄');foundS=true;break;}
+      }
+      if(!foundS){
+        // check animals nearby for pet hint
+        var foundA=false;
+        for(var ai3=0;ai3<animals.length;ai3++){
+          var a3=animals[ai3];
+          var adx=p2.x-a3.x,adz=p2.z-a3.z;
+          if(adx*adx+adz*adz<60){
+            msg('[F] Погладить '+animalNames[a3.type]);
+            foundA=true; break;
+          }
+        }
+        if(!foundA) noMsg();
+      }
+    }
+  }
+
+  updateHUD();
+  renderer.render(scene,camera);
+}
+
+animate();
+})();
+</script>
+</body>
+</html>
